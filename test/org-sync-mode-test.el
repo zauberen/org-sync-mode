@@ -1,0 +1,389 @@
+;;; org-sync-mode-test.el --- Tests for org-sync-mode -*- lexical-binding: t; -*-
+
+;;; Commentary:
+
+;; These tests use real Git repositories in a temporary directory.  Run them
+;; from the top-level directory with:
+;;
+;;   emacs -Q --batch -L . -l test/org-sync-mode-test.el \
+;;     -f ert-run-tests-batch-and-exit
+
+;;; Code:
+
+(require 'ert)
+(require 'org)
+(require 'org-sync-mode)
+
+(defvar org-sync-mode-test--dir nil "Temporary directory of the current test.")
+(defvar org-sync-mode-test--messages nil "Messages of the current test.")
+
+(defun org-sync-mode-test--sh (dir command)
+  "Run shell COMMAND in DIR below the test directory and return its output.
+Signal an error if it fails."
+  (let ((default-directory
+         (file-name-as-directory
+          (expand-file-name dir org-sync-mode-test--dir))))
+    (with-temp-buffer
+      (unless (eql 0 (call-process "sh" nil t nil "-c" command))
+        (error "Command failed: %s\n%s" command (buffer-string)))
+      (string-trim (buffer-string)))))
+
+(defun org-sync-mode-test--file (name)
+  "Return the absolute name of file NAME below the test directory."
+  (expand-file-name name org-sync-mode-test--dir))
+
+(defmacro org-sync-mode-test--with-repos (&rest body)
+  "Run BODY with clones \"a\" and \"b\" of the bare repository \"remote\".
+Both contain a file \"n.org\"."
+  (declare (indent 0) (debug t))
+  `(let* ((org-sync-mode-test--dir
+           (file-name-as-directory
+            (file-truename (make-temp-file "org-sync-mode-test" t))))
+          (org-sync-mode-test--messages nil)
+          (process-environment
+           (append (list "GIT_CONFIG_NOSYSTEM=1"
+                         (concat "GIT_CONFIG_GLOBAL="
+                                 org-sync-mode-test--dir "gitconfig"))
+                   process-environment))
+          (org-sync-mode--repos (make-hash-table :test 'equal))
+          (org-sync-mode-directories nil)
+          (org-sync-mode-auto-pull t)
+          (org-sync-mode-auto-push t)
+          (org-sync-mode-wait-seconds 60)
+          (org-sync-mode-save-threshold 5)
+          (make-backup-files nil)
+          (record (lambda (format &rest args)
+                    (when format
+                      (push (apply #'format-message format args)
+                            org-sync-mode-test--messages)))))
+     (unwind-protect
+         (progn
+           (org-sync-mode-test--sh
+            "" "git config --global user.name Test
+                git config --global user.email test@example.com
+                git config --global init.defaultBranch main
+                git init -q --bare remote
+                git clone -q remote a 2>/dev/null
+                printf '* One\\none\\n* Two\\ntwo\\n' > a/n.org
+                cd a && git add . && git commit -qm init && git push -q
+                cd .. && git clone -q remote b")
+           (advice-add 'message :before record)
+           ,@body)
+       (advice-remove 'message record)
+       (org-sync-mode -1)
+       (dolist (buffer (buffer-list))
+         (when (string-prefix-p org-sync-mode-test--dir
+                                (or (buffer-file-name buffer) ""))
+           (with-current-buffer buffer (set-buffer-modified-p nil))
+           (kill-buffer buffer)))
+       (delete-directory org-sync-mode-test--dir t))))
+
+(defun org-sync-mode-test--repo (name)
+  "Return the state of the repository called NAME."
+  (org-sync-mode--get-repo
+   (file-name-as-directory (org-sync-mode-test--file name))))
+
+(defun org-sync-mode-test--wait (name)
+  "Wait for the running sync of the repository called NAME."
+  (let ((repo (org-sync-mode-test--repo name))
+        (deadline (+ (float-time) 20)))
+    (while (org-sync-mode--repo-running repo)
+      (when (> (float-time) deadline)
+        (error "Sync does not finish"))
+      (accept-process-output nil 0.02))))
+
+(defun org-sync-mode-test--sync (name)
+  "Sync the repository called NAME and wait for that."
+  (org-sync-mode-sync (org-sync-mode-test--file name))
+  (org-sync-mode-test--wait name))
+
+(defun org-sync-mode-test--said-p (regexp)
+  "Return non-nil if there was a message matching REGEXP."
+  (seq-some (lambda (message) (string-match-p regexp message))
+            org-sync-mode-test--messages))
+
+(defun org-sync-mode-test--edit (name text)
+  "Append TEXT to file NAME in a buffer, save it, and return the buffer."
+  (with-current-buffer (find-file-noselect (org-sync-mode-test--file name))
+    (goto-char (point-max))
+    (insert text)
+    (save-buffer)
+    (current-buffer)))
+
+;;;; Scheduling
+
+(ert-deftest org-sync-mode-test-debounce ()
+  "Several saves lead to one commit after the delay."
+  (org-sync-mode-test--with-repos
+    (let ((org-sync-mode-wait-seconds 0.3))
+      (org-sync-mode 1)
+      (dotimes (_ 3) (org-sync-mode-test--edit "a/n.org" "x\n"))
+      (should (equal (org-sync-mode-test--sh "a" "git rev-list --count HEAD")
+                     "1"))
+      (sleep-for 0.5)
+      (org-sync-mode-test--wait "a")
+      (should (equal (org-sync-mode-test--sh "a" "git rev-list --count HEAD")
+                     "2"))
+      (should (equal (org-sync-mode-test--sh "remote" "git rev-list --count main")
+                     "2")))))
+
+(ert-deftest org-sync-mode-test-threshold ()
+  "Enough saves trigger a sync right away, and nil disables that."
+  (org-sync-mode-test--with-repos
+    (org-sync-mode 1)
+    (let ((org-sync-mode-save-threshold nil))
+      (dotimes (_ 7) (org-sync-mode-test--edit "a/n.org" "x\n"))
+      (should-not (org-sync-mode--repo-running (org-sync-mode-test--repo "a"))))
+    (setf (org-sync-mode--repo-saves (org-sync-mode-test--repo "a")) 0)
+    (dotimes (_ 5) (org-sync-mode-test--edit "a/n.org" "x\n"))
+    (should (org-sync-mode--repo-running (org-sync-mode-test--repo "a")))
+    (should-not (org-sync-mode--repo-timer (org-sync-mode-test--repo "a")))
+    (org-sync-mode-test--wait "a")
+    (should (equal (org-sync-mode-test--sh "a" "git status --porcelain") ""))))
+
+(ert-deftest org-sync-mode-test-save-during-sync ()
+  "A save during a sync is not lost, and syncs do not overlap."
+  (org-sync-mode-test--with-repos
+    (let ((org-sync-mode-save-threshold 1))
+      (org-sync-mode 1)
+      (org-sync-mode-test--edit "a/n.org" "x\n")
+      (accept-process-output nil 0.01)
+      (org-sync-mode-test--edit "a/n.org" "y\n")
+      (should (org-sync-mode--repo-queued (org-sync-mode-test--repo "a")))
+      (org-sync-mode-test--wait "a")
+      (should (equal (org-sync-mode-test--sh "a" "git status --porcelain -b")
+                     "## main...origin/main")))))
+
+(ert-deftest org-sync-mode-test-which-files ()
+  "Only Org files in repositories and wanted directories count."
+  (org-sync-mode-test--with-repos
+    (org-sync-mode 1)
+    (make-directory (org-sync-mode-test--file "plain"))
+    (org-sync-mode-test--edit "plain/n.org" "x\n")
+    (org-sync-mode-test--edit "a/n.txt" "x\n")
+    (let ((org-sync-mode-directories (list (org-sync-mode-test--file "b"))))
+      (org-sync-mode-test--edit "a/n.org" "x\n")
+      (should (= 0 (hash-table-count org-sync-mode--repos)))
+      (org-sync-mode-test--edit "b/n.org" "x\n")
+      (should (org-sync-mode--repo-timer (org-sync-mode-test--repo "b"))))
+    ;; Notes are often symlinked to from elsewhere.
+    (make-symbolic-link (org-sync-mode-test--file "a/n.org")
+                        (org-sync-mode-test--file "plain/link.org"))
+    (kill-buffer (find-buffer-visiting (org-sync-mode-test--file "a/n.org")))
+    (org-sync-mode-test--edit "plain/link.org" "x\n")
+    (should (org-sync-mode--repo-timer (org-sync-mode-test--repo "a")))))
+
+(ert-deftest org-sync-mode-test-disable ()
+  "Disabling the mode cancels what is pending."
+  (org-sync-mode-test--with-repos
+    (org-sync-mode 1)
+    (org-sync-mode-test--edit "a/n.org" "x\n")
+    (let ((timer (org-sync-mode--repo-timer (org-sync-mode-test--repo "a"))))
+      (should (memq timer timer-list))
+      (org-sync-mode -1)
+      (should-not (memq timer timer-list)))
+    (org-sync-mode-test--edit "a/n.org" "x\n")
+    (should-not (org-sync-mode--repo-timer (org-sync-mode-test--repo "a")))))
+
+;;;; Committing
+
+(ert-deftest org-sync-mode-test-commit-content ()
+  "Attachments and deletions are committed, Emacs's own files are not."
+  (org-sync-mode-test--with-repos
+    (org-sync-mode-test--sh
+     "a" "echo '*.log' > .gitignore; echo x > x.log
+          mkdir -p data sub; echo x > 'data/ü 1.png'; echo x > sub/s.org
+          for d in . sub; do echo x > $d/n.org~; echo x > \"$d/#n.org#\"
+          ln -s me@host.1 $d/.#n.org; done; rm n.org")
+    (org-sync-mode-test--sync "a")
+    (should (equal (org-sync-mode-test--sh
+                    "remote" "git -c core.quotePath=false ls-tree -r --name-only main")
+                   ".gitignore\ndata/ü 1.png\nsub/s.org"))))
+
+(ert-deftest org-sync-mode-test-new-local-repo ()
+  "A repository without commits and remotes is synced without complaints."
+  (org-sync-mode-test--with-repos
+    (org-sync-mode-test--sh "" "git init -q c; echo x > c/n.org")
+    (org-sync-mode-test--sync "c")
+    (should (org-sync-mode-test--said-p "c/: committed\\'"))
+    (org-sync-mode-test--sync "c")
+    (should (org-sync-mode-test--said-p "c/: nothing to do\\'"))))
+
+(ert-deftest org-sync-mode-test-empty-remote ()
+  "The first push to an empty remote works."
+  (org-sync-mode-test--with-repos
+    (org-sync-mode-test--sh
+     "" "git init -q --bare r2; git clone -q r2 c 2>/dev/null; echo x > c/n.org")
+    (org-sync-mode-test--sync "c")
+    (should (org-sync-mode-test--said-p "c/: committed, pushed\\'"))))
+
+(ert-deftest org-sync-mode-test-hands-off ()
+  "Do not commit when that would interfere with what the user is doing."
+  (org-sync-mode-test--with-repos
+    (org-sync-mode-test--sh
+     "a" "git switch -qc other; echo other > n.org; git commit -qam other
+          git switch -q main; echo main > n.org; git commit -qam main")
+    (dolist (case '(("git merge other || true" "git merge --abort" "a merge")
+                    ("git rebase other || true" "git rebase --abort" "a rebase")
+                    ("git cherry-pick other || true" "git cherry-pick --abort"
+                     "a cherry-pick")
+                    ("git switch -q --detach; echo x > n.org"
+                     "git checkout -q n.org; git switch -q main" "detached")
+                    ("echo x > n.org; git stash -q; echo y > n.org
+                      git commit -qam y; git stash pop || true"
+                     "git reset -q --hard" "unresolved conflicts")))
+      (org-sync-mode-test--sh "a" (car case))
+      (let ((before (org-sync-mode-test--sh "a" "git rev-parse HEAD; git status")))
+        (setq org-sync-mode-test--messages nil)
+        (org-sync-mode-test--sync "a")
+        (should (org-sync-mode-test--said-p (nth 2 case)))
+        (should (equal before (org-sync-mode-test--sh
+                               "a" "git rev-parse HEAD; git status"))))
+      (org-sync-mode-test--sh "a" (nth 1 case)))))
+
+(ert-deftest org-sync-mode-test-commit-failure ()
+  "A failing commit is reported, not pushed, and counts as unsynced."
+  (org-sync-mode-test--with-repos
+    (org-sync-mode-test--sh
+     "a" "printf '#!/bin/sh\necho no way >&2; exit 1' > .git/hooks/pre-commit
+          chmod +x .git/hooks/pre-commit; echo x >> n.org")
+    (org-sync-mode-test--sync "a")
+    (should (org-sync-mode-test--said-p "commit failed: no way"))
+    (should (org-sync-mode--repo-unsynced (org-sync-mode-test--repo "a")))))
+
+(ert-deftest org-sync-mode-test-no-git ()
+  "Without Git, saving still works and the problem is reported."
+  (org-sync-mode-test--with-repos
+    (org-sync-mode 1)
+    (let ((org-sync-mode-save-threshold 1)
+          (vc-handled-backends nil)
+          (exec-path nil))
+      (org-sync-mode-test--edit "a/n.org" "x\n")
+      (should (org-sync-mode-test--said-p "Searching for program"))
+      (should-not (org-sync-mode--repo-running (org-sync-mode-test--repo "a"))))))
+
+;;;; Pulling and pushing
+
+(ert-deftest org-sync-mode-test-diverged ()
+  "Changes to different places are merged, pushed and shown."
+  (org-sync-mode-test--with-repos
+    (org-sync-mode-test--sh
+     "b" "sed -i.bak 's/^one/ONE/' n.org; rm n.org.bak
+          git commit -qam b; git push -q")
+    (let ((buffer (org-sync-mode-test--edit "a/n.org" "mine\n")))
+      (org-sync-mode-test--sync "a")
+      (should (org-sync-mode-test--said-p "a/: committed, pulled, pushed\\'"))
+      (should (equal (org-sync-mode-test--sh "remote" "git show main:n.org")
+                     "* One\nONE\n* Two\ntwo\nmine"))
+      (with-current-buffer buffer
+        (should (derived-mode-p 'org-mode))
+        (should (string-match-p "ONE" (buffer-string)))
+        (should (verify-visited-file-modtime))
+        (should-not (buffer-modified-p))))))
+
+(ert-deftest org-sync-mode-test-modified-buffer-kept ()
+  "Pulling does not discard unsaved edits."
+  (org-sync-mode-test--with-repos
+    (org-sync-mode-test--sh
+     "b" "echo theirs >> n.org; git commit -qam b; git push -q")
+    (with-current-buffer
+        (find-file-noselect (org-sync-mode-test--file "a/n.org"))
+      (insert "unsaved")
+      (org-sync-mode-test--sync "a")
+      (should (org-sync-mode-test--said-p "a/: pulled\\'"))
+      (should (buffer-modified-p))
+      (should (string-prefix-p "unsaved" (buffer-string)))
+      ;; Emacs must still notice that the file changed when saving.
+      (should-not (verify-visited-file-modtime)))))
+
+(ert-deftest org-sync-mode-test-conflict ()
+  "A conflicting merge is undone, and nothing broken is pushed."
+  (org-sync-mode-test--with-repos
+    (org-sync-mode-test--sh
+     "b" "echo theirs >> n.org; git commit -qam b; git push -q")
+    (let ((buffer (org-sync-mode-test--edit "a/n.org" "mine\n")))
+      (with-current-buffer buffer (insert "unsaved"))
+      (dotimes (_ 2)
+        (org-sync-mode-test--sync "a"))
+      (should (org-sync-mode-test--said-p
+               "committed, but upstream changes conflict in n.org; merge undone"))
+      (should (equal (org-sync-mode-test--sh "a" "git status --porcelain -b -uno
+                                                  tail -n 1 n.org")
+                     "## main...origin/main [ahead 1, behind 1]\nmine"))
+      (should (equal (org-sync-mode-test--sh
+                      "remote" "git show main:n.org | tail -n 1")
+                     "theirs"))
+      ;; Saving must not ask whether to overwrite the "changed" file.
+      (should (verify-visited-file-modtime buffer)))))
+
+(ert-deftest org-sync-mode-test-offline-then-online ()
+  "Commits made while offline are pushed later, even without new changes."
+  (org-sync-mode-test--with-repos
+    (org-sync-mode-test--sh "" "mv remote gone; echo x >> a/n.org")
+    (org-sync-mode-test--sync "a")
+    (should (org-sync-mode-test--said-p "committed, but fetch failed: fatal:"))
+    (let ((org-sync-mode-auto-pull nil))
+      (org-sync-mode-test--sync "a")
+      (should (org-sync-mode-test--said-p "a/: push failed: fatal:")))
+    (org-sync-mode-test--sh "" "mv gone remote")
+    (org-sync-mode-test--sync "a")
+    (should (org-sync-mode-test--said-p "a/: pushed\\'"))))
+
+(ert-deftest org-sync-mode-test-defaults-stay-local ()
+  "Nothing is pulled or pushed unless asked for."
+  (org-sync-mode-test--with-repos
+    (let ((org-sync-mode-auto-pull nil)
+          (org-sync-mode-auto-push nil))
+      (org-sync-mode-test--sh "" "mv remote gone; echo x >> a/n.org")
+      (org-sync-mode-test--sync "a")
+      (should (org-sync-mode-test--said-p "a/: committed\\'")))))
+
+(ert-deftest org-sync-mode-test-slow-network ()
+  "A slow remote does not block Emacs, and a hanging one is given up on."
+  (org-sync-mode-test--with-repos
+    (let ((org-sync-mode-network-timeout 1)
+          (start (float-time)))
+      (org-sync-mode-test--sh
+       "a" "git config remote.origin.uploadpack 'sleep 15; git-upload-pack'
+            echo x >> n.org")
+      (org-sync-mode-sync (org-sync-mode-test--file "a"))
+      (should (< (- (float-time) start) 0.5))
+      (org-sync-mode-test--wait "a")
+      (should (< (- (float-time) start) 8))
+      (should (org-sync-mode-test--said-p "committed, but fetch failed")))))
+
+;;;; Exiting
+
+(ert-deftest org-sync-mode-test-exit ()
+  "Pending saves are committed on exit, whatever is going on."
+  (org-sync-mode-test--with-repos
+    (org-sync-mode 1)
+    (should (memq #'org-sync-mode--commit-before-exit kill-emacs-hook))
+    ;; Waiting for the timer.
+    (org-sync-mode-test--edit "a/n.org" "x\n")
+    (org-sync-mode--commit-before-exit)
+    (should (equal (org-sync-mode-test--sh "a" "git status --porcelain -b")
+                   "## main...origin/main [ahead 1]"))
+    ;; In the middle of a local step.
+    (org-sync-mode-test--edit "a/n.org" "x\n")
+    (org-sync-mode-sync (org-sync-mode-test--file "a"))
+    (org-sync-mode--commit-before-exit)
+    (should (equal (org-sync-mode-test--sh "a" "git status --porcelain -b")
+                   "## main...origin/main [ahead 2]"))
+    ;; While waiting for the network.
+    (org-sync-mode-test--sh
+     "a" "git config remote.origin.uploadpack 'sleep 5; git-upload-pack'")
+    (org-sync-mode-sync (org-sync-mode-test--file "a"))
+    (let ((repo (org-sync-mode-test--repo "a")))
+      (while (not (and (org-sync-mode--repo-process repo)
+                       (org-sync-mode--repo-network repo)))
+        (accept-process-output nil 0.02)))
+    (org-sync-mode-test--edit "a/n.org" "x\n")
+    (let ((start (float-time)))
+      (org-sync-mode--commit-before-exit)
+      (should (< (- (float-time) start) 2)))
+    (should (equal (org-sync-mode-test--sh "a" "git status --porcelain -b")
+                   "## main...origin/main [ahead 3]"))))
+
+(provide 'org-sync-mode-test)
+;;; org-sync-mode-test.el ends here
