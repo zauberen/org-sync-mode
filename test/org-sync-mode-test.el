@@ -46,7 +46,8 @@ Both contain a file \"n.org\"."
                                  org-sync-mode-test--dir "gitconfig"))
                    process-environment))
           (org-sync-mode--repos (make-hash-table :test 'equal))
-          (org-sync-mode-directories nil)
+          (org-sync-mode-directories t)
+          (org-sync-mode--hint-shown nil)
           (org-sync-mode-auto-pull t)
           (org-sync-mode-auto-push t)
           (org-sync-mode-wait-seconds 60)
@@ -184,6 +185,29 @@ Both contain a file \"n.org\"."
       (should-not (memq timer timer-list)))
     (org-sync-mode-test--edit "a/n.org" "x\n")
     (should-not (org-sync-mode--repo-timer (org-sync-mode-test--repo "a")))))
+
+(ert-deftest org-sync-mode-test-default-directories ()
+  "By default only files below `org-directory' count."
+  (org-sync-mode-test--with-repos
+    (should (eq (eval (car (get 'org-sync-mode-directories 'standard-value)) t)
+                'org-directory))
+    (let ((org-sync-mode-directories 'org-directory)
+          (org-directory (org-sync-mode-test--file "missing")))
+      (org-sync-mode 1)
+      (org-sync-mode-test--edit "b/n.org" "x\n")
+      (should (org-sync-mode-test--said-p "not syncing .*b/n\\.org"))
+      ;; Say so only once.
+      (setq org-sync-mode-test--messages nil)
+      (org-sync-mode-test--edit "b/n.org" "x\n")
+      (should-not (org-sync-mode-test--said-p "not syncing"))
+      (should (= 0 (hash-table-count org-sync-mode--repos)))
+      ;; The variable may be set late, and point to a symlink.
+      (make-symbolic-link (org-sync-mode-test--file "a")
+                          (org-sync-mode-test--file "notes"))
+      (setq org-directory (org-sync-mode-test--file "notes"))
+      (org-sync-mode-test--edit "a/n.org" "x\n")
+      (should (org-sync-mode--repo-timer (org-sync-mode-test--repo "a")))
+      (should (= 1 (hash-table-count org-sync-mode--repos))))))
 
 ;;;; Committing
 

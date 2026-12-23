@@ -21,7 +21,6 @@ With [Elpaca](https://github.com/progfolio/elpaca):
 (use-package org-sync-mode
   :ensure (:host github :repo "zauberen/org-sync-mode")
   :custom
-  (org-sync-mode-directories '("~/org"))
   (org-sync-mode-auto-pull t)
   (org-sync-mode-auto-push t)
   :config
@@ -32,16 +31,20 @@ With the `use-package` built into Emacs 30, replace the `:ensure` line with
 `:vc (:url "https://github.com/zauberen/org-sync-mode")`.
 
 > [!IMPORTANT]
+> Only files below `org-directory` (`~/org` unless you changed it) trigger a
+> sync. If you keep your notes elsewhere, set `org-sync-mode-directories`, for
+> example to `'("~/notes" "~/work/notes")`.
+>
 > A sync commits **everything** in the repository, so that attachments and
-> images are included, not just the file you saved. By default this happens for
-> any Org file in any Git repository, including the `README.org` of a project
-> you are working on. Set `org-sync-mode-directories` to limit it to your notes.
+> images are included, not just the file you saved. So keep your notes in a
+> repository of their own, and think twice before setting the option to `t`,
+> which syncs any repository in which you save an Org file.
 
 ## Options
 
 | Option                          | Default                 | Meaning                                                             |
 |---------------------------------|-------------------------|---------------------------------------------------------------------|
-| `org-sync-mode-directories`     | `nil`                   | Only sync for files below these directories; `nil` means everywhere |
+| `org-sync-mode-directories`     | `'org-directory`        | Only sync for files below these directories; `t` means everywhere   |
 | `org-sync-mode-wait-seconds`    | `60`                    | Sync this long after the last save                                  |
 | `org-sync-mode-save-threshold`  | `5`                     | Sync right away after this many saves; `nil` to always wait         |
 | `org-sync-mode-auto-pull`       | `nil`                   | Fetch and merge the upstream branch after committing                |

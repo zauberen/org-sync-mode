@@ -22,14 +22,16 @@
 ;; merge conflicts it is undone and reported; conflict markers never end up
 ;; in your notes.  Git runs in the background and does not block Emacs.
 ;;
-;; The *whole* repository is committed, not just the file you saved.  If you
-;; edit Org files in repositories that you do not want synced, set
-;; `org-sync-mode-directories'.
+;; Only files below `org-directory' trigger a sync, unless you change
+;; `org-sync-mode-directories'.  But note that the *whole* repository is then
+;; committed, not just the file you saved.
 
 ;;; Code:
 
 (require 'cl-lib)
 (require 'subr-x)
+
+(defvar org-directory)                  ; Org is not loaded just for this.
 
 ;;;; Options
 
@@ -38,15 +40,20 @@
   :group 'org
   :prefix "org-sync-mode-")
 
-(defcustom org-sync-mode-directories nil
+(defcustom org-sync-mode-directories 'org-directory
   "Directories whose Org files are synced automatically.
-If nil, saving any Org file inside any Git repository triggers a sync of
-that repository.  Otherwise only files below one of these directories do.
+This is either a list of directories, or the symbol `org-directory' for the
+directory that the variable of that name specifies.  Saving an Org file
+elsewhere does not trigger a sync.
+
+If this is t, saving any Org file inside any Git repository triggers a sync
+of that repository, including for example the README of a project.
 
 Note that a sync always commits the whole repository containing the file,
 even if only a subdirectory of it is listed here."
-  :type '(choice (const :tag "Any Git repository" nil)
-                 (repeat :tag "Only these directories" directory)))
+  :type '(choice (const :tag "The value of `org-directory'" org-directory)
+                 (repeat :tag "These directories" directory)
+                 (const :tag "Any Git repository" t)))
 
 (defcustom org-sync-mode-wait-seconds 60
   "Number of seconds to wait after the last save before syncing."
@@ -97,6 +104,9 @@ A merge that conflicts is undone, leaving the local commits in place."
 (defvar org-sync-mode--exiting nil
   "Non-nil while Emacs exits.
 Git then runs synchronously, and steps that need the network are skipped.")
+
+(defvar org-sync-mode--hint-shown nil
+  "Non-nil if the user was told that a file is outside of `org-directory'.")
 
 (defconst org-sync-mode--log-buffer "*org-sync-mode-log*"
   "Name of the buffer that Git's output is logged to.")
@@ -456,17 +466,30 @@ BUFFERS are the buffers that were in sync with their files before the merge."
 (defun org-sync-mode--wanted-p (file)
   "Return non-nil if saving FILE should trigger a sync.
 See `org-sync-mode-directories'."
-  (or (null org-sync-mode-directories)
+  (or (eq org-sync-mode-directories t)
       (let ((file (file-truename file)))
-        (seq-some (lambda (dir) (file-in-directory-p file dir))
-                  org-sync-mode-directories))))
+        (seq-some (lambda (dir)
+                    (and (not (file-remote-p dir))
+                         (file-in-directory-p file dir)))
+                  (if (eq org-sync-mode-directories 'org-directory)
+                      (list org-directory)
+                    org-sync-mode-directories)))))
 
 (defun org-sync-mode-after-save ()
   "Schedule a sync if the current buffer visits an Org file in a repository.
 This is meant for `after-save-hook'."
   (when-let ((file (and (derived-mode-p 'org-mode) buffer-file-name))
              (root (org-sync-mode--find-root file)))
-    (when (org-sync-mode--wanted-p file)
+    (if (not (org-sync-mode--wanted-p file))
+        ;; Someone who keeps notes elsewhere should not have to find out the
+        ;; hard way that they are not synced, but once is enough.
+        (when (and (eq org-sync-mode-directories 'org-directory)
+                   (not org-sync-mode--hint-shown))
+          (setq org-sync-mode--hint-shown t)
+          (message "org-sync: not syncing %s, which is outside of %s; \
+see `org-sync-mode-directories'"
+                   (abbreviate-file-name file)
+                   (abbreviate-file-name org-directory)))
       (let ((repo (org-sync-mode--get-repo root)))
         (setf (org-sync-mode--repo-unsynced repo) t)
         (cl-incf (org-sync-mode--repo-saves repo))
