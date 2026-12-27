@@ -5,7 +5,8 @@
 ;; Version: 0.1.0
 
 ;;; Commentary:
-;; This package automatically commits and syncs Org-mode notes to a Git repository on save.
+;; This package automatically commits and syncs Org-mode notes to a Git repository
+;; when Emacs starts and on save.
 ;; It includes debouncing to prevent commit spam.
 ;;
 ;; State (save counts and timers) is tracked per Git repo root, so multiple
@@ -13,6 +14,7 @@
 
 ;;; Code:
 
+(require 'cl-lib)
 (require 'org)
 
 (defgroup org-sync-mode nil
@@ -43,6 +45,16 @@
   "Number of saves to trigger an immediate sync regardless of timer."
   :type 'integer
   :group 'org-sync-mode)
+
+(defcustom org-sync-mode-startup-directories nil
+  "Directories whose Git repos are synced when Emacs starts.
+If nil, use `org-directory'.  Directories that do not exist or are not
+inside a Git repo are ignored."
+  :type '(repeat directory)
+  :group 'org-sync-mode)
+
+;; Defined by `define-minor-mode' below; declared here for the byte-compiler.
+(defvar org-sync-mode)
 
 ;; Per-repo state, keyed by repo root directory string.
 (defvar org-sync-mode--save-counts (make-hash-table :test 'equal)
@@ -118,13 +130,44 @@ Only acts on org-mode buffers that belong to a Git repository."
                                      #'org-sync-mode-sync repo-root)
                      org-sync-mode--timers)))))))
 
+(defun org-sync-mode--startup-repo-roots ()
+  "Return the distinct Git repo roots to sync when Emacs starts."
+  (let (roots)
+    (dolist (dir (or org-sync-mode-startup-directories (list org-directory)))
+      (let ((dir (file-name-as-directory (expand-file-name dir))))
+        (when (file-directory-p dir)
+          (when-let ((root (org-sync-mode--get-repo-root dir)))
+            (cl-pushnew root roots :test #'equal)))))
+    (nreverse roots)))
+
+(defun org-sync-mode--startup-sync ()
+  "Sync every repo in `org-sync-mode-startup-directories'.
+Errors are reported as messages so they cannot interrupt Emacs startup."
+  ;; The mode may have been turned off again since this was scheduled.
+  (when org-sync-mode
+    (with-demoted-errors "Org-sync-mode: Startup sync failed: %S"
+      (mapc #'org-sync-mode-sync (org-sync-mode--startup-repo-roots)))))
+
+(defun org-sync-mode--schedule-startup-sync ()
+  "Arrange for `org-sync-mode--startup-sync' to run once init is done.
+Waiting until then means settings made after the mode is enabled still apply."
+  (if after-init-time
+      ;; Init is already over, e.g. a package manager such as Elpaca loaded
+      ;; us asynchronously, so `emacs-startup-hook' may never run again.
+      (run-with-timer 0 nil #'org-sync-mode--startup-sync)
+    (add-hook 'emacs-startup-hook #'org-sync-mode--startup-sync)))
+
 ;;;###autoload
 (define-minor-mode org-sync-mode
-  "Minor mode to automatically sync Org notes with Git."
+  "Minor mode to automatically sync Org notes with Git.
+Syncs as soon as Emacs has started (or right away, if the mode is
+enabled later), and then after saves."
   :lighter " OrgSync"
   :global t
   (if org-sync-mode
-      (add-hook 'after-save-hook #'org-sync-mode-after-save)
+      (progn
+        (add-hook 'after-save-hook #'org-sync-mode-after-save)
+        (org-sync-mode--schedule-startup-sync))
     (remove-hook 'after-save-hook #'org-sync-mode-after-save)
     ;; Cancel all pending timers and reset state on disable.
     (maphash (lambda (_root timer) (cancel-timer timer)) org-sync-mode--timers)

@@ -3,6 +3,7 @@
 An Emacs package to automatically sync Org-mode notes on save with smart debouncing and Git integration.
 
 ## Features
+- **Sync on startup**: Syncs your notes as soon as Emacs starts.
 - **Auto-commit on save**: Triggers a git commit when Org files are saved.
 - **Smart Debouncing**: Batches multiple saves within a short window into a single commit to prevent commit spam.
 - **Auto Push/Pull**: Configurable options to automatically sync with remote repositories.
@@ -14,7 +15,9 @@ An Emacs package to automatically sync Org-mode notes on save with smart debounc
 Add the following to your Emacs configuration:
 ```elisp
 (use-package org-sync-mode
-  :ensure (:repo "zauberen/org-sync-mode" :host github))
+  :ensure (:repo "zauberen/org-sync-mode" :host github)
+  :config
+  (org-sync-mode 1))
 ```
 
 ## Configuration
@@ -24,3 +27,11 @@ Example configuration:
 (setq org-sync-mode-auto-pull t)
 (setq org-sync-mode-wait-seconds 60)
 ```
+
+### Sync on startup
+When `org-sync-mode` is enabled in your configuration, it syncs once Emacs has finished starting. By default it syncs the repository containing `org-directory`. If your notes live elsewhere, or in several repositories, list them:
+```elisp
+(setq org-sync-mode-startup-directories '("~/notes" "~/work/org"))
+```
+
+The startup sync follows the same settings as any other sync, so set `org-sync-mode-auto-pull` to `t` to fetch changes from your other machines when Emacs starts. Emacs waits for the pull to finish.
