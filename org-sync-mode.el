@@ -27,7 +27,8 @@
   :group 'org-sync-mode)
 
 (defcustom org-sync-mode-auto-push nil
-  "If non-nil, automatically push after committing."
+  "If non-nil, automatically push when syncing.
+This includes earlier commits that have not been pushed yet."
   :type 'boolean
   :group 'org-sync-mode)
 
@@ -127,21 +128,32 @@ commit the result (or abort the merge or rebase)."
       (message "Org-sync-mode: Pulled latest changes.")
     (message "Org-sync-mode: WARNING - git pull failed for %s." repo-root)))
 
-(defun org-sync-mode--commit-and-push (repo-root)
-  "Commit any changes in REPO-ROOT, then push if `org-sync-mode-auto-push'."
+(defun org-sync-mode--commit (repo-root)
+  "Commit any changes in REPO-ROOT.  Return non-nil if a commit was made."
   (org-sync-mode--git-run repo-root "add" ".")
   ;; Only commit if there are staged changes
   (cond
    ((= 0 (org-sync-mode--git-run repo-root "diff-index" "--quiet" "HEAD" "--"))
-    (message "Org-sync-mode: No changes to commit."))
-   ((not (= 0 (org-sync-mode--git-run repo-root "commit" "-m" org-sync-mode-commit-message)))
-    (message "Org-sync-mode: WARNING - git commit failed for %s." repo-root))
-   (t
+    (message "Org-sync-mode: No changes to commit.")
+    nil)
+   ((= 0 (org-sync-mode--git-run repo-root "commit" "-m" org-sync-mode-commit-message))
     (message "Org-sync-mode: Committed changes.")
-    (when org-sync-mode-auto-push
-      (if (= 0 (org-sync-mode--git-run repo-root "push"))
-          (message "Org-sync-mode: Pushed changes.")
-        (message "Org-sync-mode: WARNING - git push failed for %s." repo-root))))))
+    t)
+   (t
+    (message "Org-sync-mode: WARNING - git commit failed for %s." repo-root)
+    nil)))
+
+(defun org-sync-mode--unpushed-p (repo-root)
+  "Return non-nil if REPO-ROOT has commits its remote branch lacks.
+This compares against the last known state of the remote, without network
+access.  Return nil if the current branch has no remote branch."
+  (org-sync-mode--git-lines repo-root "rev-list" "--max-count=1" "@{push}..HEAD"))
+
+(defun org-sync-mode--push (repo-root)
+  "Push in REPO-ROOT, reporting the result."
+  (if (= 0 (org-sync-mode--git-run repo-root "push"))
+      (message "Org-sync-mode: Pushed changes.")
+    (message "Org-sync-mode: WARNING - git push failed for %s." repo-root)))
 
 (defun org-sync-mode-sync (repo-root)
   "Perform the git sync operations for the repo at REPO-ROOT.
@@ -161,7 +173,11 @@ from the current buffer."
     ;; leave conflicts behind even when the pull itself succeeds.
     (when (or (not org-sync-mode-auto-pull)
               (org-sync-mode--safe-to-commit-p repo-root))
-      (org-sync-mode--commit-and-push repo-root)))
+      (let ((committed (org-sync-mode--commit repo-root)))
+        ;; Also push commits left over from earlier, e.g. made while offline.
+        (when (and org-sync-mode-auto-push
+                   (or committed (org-sync-mode--unpushed-p repo-root)))
+          (org-sync-mode--push repo-root)))))
   (org-sync-mode--cancel-timer repo-root))
 
 (defun org-sync-mode-after-save ()

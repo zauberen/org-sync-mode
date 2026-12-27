@@ -37,4 +37,4 @@ When `org-sync-mode` is enabled in your configuration, it syncs once Emacs has f
 The startup sync follows the same settings as any other sync, so set `org-sync-mode-auto-pull` to `t` to fetch changes from your other machines when Emacs starts. Emacs waits for the pull to finish.
 
 ### Merge conflicts
-If a pull hits a merge conflict, syncing stops for that repository and Emacs shows a warning naming the conflicted files. Nothing is committed or pushed. Resolve the conflict and commit the result (or abort the merge), and syncing resumes. If a pull fails for another reason, such as being offline, your changes are still committed locally.
+If a pull hits a merge conflict, syncing stops for that repository and Emacs shows a warning naming the conflicted files. Nothing is committed or pushed. Resolve the conflict and commit the result (or abort the merge), and syncing resumes. If a pull fails for another reason, such as being offline, your changes are still committed locally. With `org-sync-mode-auto-push` on, the next sync that can reach the remote pushes them.
