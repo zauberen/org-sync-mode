@@ -83,30 +83,85 @@ inside a Git repo are ignored."
     (cancel-timer timer))
   (remhash repo-root org-sync-mode--timers))
 
+(defun org-sync-mode--git-lines (dir &rest args)
+  "Run git with ARGS in DIR and return its output as a list of lines."
+  (let ((default-directory dir))
+    (with-temp-buffer
+      (apply #'call-process "git" nil '(t nil) nil args)
+      (split-string (buffer-string) "\n" t))))
+
+(defun org-sync-mode--blocked-reason (repo-root)
+  "Return a string saying why REPO-ROOT is unsafe to commit, or nil if it is safe.
+Committing with unresolved conflicts would record the conflict markers,
+and committing during a merge or rebase would interfere with it."
+  (let ((conflicts (org-sync-mode--git-lines
+                    repo-root "-c" "core.quotePath=false"
+                    "diff" "--name-only" "--diff-filter=U"))
+        (git-dir (expand-file-name
+                  (or (car (org-sync-mode--git-lines repo-root "rev-parse" "--git-dir"))
+                      ".git")
+                  repo-root)))
+    (cond
+     (conflicts
+      (format "unresolved conflicts in %s" (string-join conflicts ", ")))
+     ((cl-some (lambda (name) (file-exists-p (expand-file-name name git-dir)))
+               '("MERGE_HEAD" "CHERRY_PICK_HEAD" "REVERT_HEAD"
+                 "rebase-merge" "rebase-apply"))
+      "a merge or rebase is still in progress"))))
+
+(defun org-sync-mode--safe-to-commit-p (repo-root)
+  "Return non-nil if REPO-ROOT can be committed, otherwise warn and return nil."
+  (let ((reason (org-sync-mode--blocked-reason repo-root)))
+    (when reason
+      (display-warning
+       'org-sync-mode
+       (format "Sync stopped for %s: %s.
+Nothing was committed or pushed.  Syncing resumes once you resolve this and
+commit the result (or abort the merge or rebase)."
+               repo-root reason)))
+    (not reason)))
+
+(defun org-sync-mode--pull (repo-root)
+  "Pull in REPO-ROOT, reporting the result."
+  (if (= 0 (org-sync-mode--git-run repo-root "pull"))
+      (message "Org-sync-mode: Pulled latest changes.")
+    (message "Org-sync-mode: WARNING - git pull failed for %s." repo-root)))
+
+(defun org-sync-mode--commit-and-push (repo-root)
+  "Commit any changes in REPO-ROOT, then push if `org-sync-mode-auto-push'."
+  (org-sync-mode--git-run repo-root "add" ".")
+  ;; Only commit if there are staged changes
+  (cond
+   ((= 0 (org-sync-mode--git-run repo-root "diff-index" "--quiet" "HEAD" "--"))
+    (message "Org-sync-mode: No changes to commit."))
+   ((not (= 0 (org-sync-mode--git-run repo-root "commit" "-m" org-sync-mode-commit-message)))
+    (message "Org-sync-mode: WARNING - git commit failed for %s." repo-root))
+   (t
+    (message "Org-sync-mode: Committed changes.")
+    (when org-sync-mode-auto-push
+      (if (= 0 (org-sync-mode--git-run repo-root "push"))
+          (message "Org-sync-mode: Pushed changes.")
+        (message "Org-sync-mode: WARNING - git push failed for %s." repo-root))))))
+
 (defun org-sync-mode-sync (repo-root)
   "Perform the git sync operations for the repo at REPO-ROOT.
+Stop with a warning, committing nothing, if the repo has unresolved
+conflicts or a merge or rebase in progress.  If a pull fails for another
+reason, such as being offline, still commit locally.
+
 Safe to call from a timer — the directory is explicit, not inferred
 from the current buffer."
   (message "Org-sync-mode: Starting sync for %s..." repo-root)
   (puthash repo-root 0 org-sync-mode--save-counts)
-  (when (= 0 (org-sync-mode--git-run repo-root "rev-parse" "--is-inside-work-tree"))
+  (when (and (= 0 (org-sync-mode--git-run repo-root "rev-parse" "--is-inside-work-tree"))
+             (org-sync-mode--safe-to-commit-p repo-root))
     (when org-sync-mode-auto-pull
-      (if (= 0 (org-sync-mode--git-run repo-root "pull"))
-          (message "Org-sync-mode: Pulled latest changes.")
-        (message "Org-sync-mode: WARNING - git pull failed for %s." repo-root)))
-
-    (org-sync-mode--git-run repo-root "add" ".")
-    ;; Only commit if there are staged changes
-    (if (not (= 0 (org-sync-mode--git-run repo-root "diff-index" "--quiet" "HEAD" "--")))
-        (if (= 0 (org-sync-mode--git-run repo-root "commit" "-m" org-sync-mode-commit-message))
-            (progn
-              (message "Org-sync-mode: Committed changes.")
-              (when org-sync-mode-auto-push
-                (if (= 0 (org-sync-mode--git-run repo-root "push"))
-                    (message "Org-sync-mode: Pushed changes.")
-                  (message "Org-sync-mode: WARNING - git push failed for %s." repo-root))))
-          (message "Org-sync-mode: WARNING - git commit failed for %s." repo-root))
-      (message "Org-sync-mode: No changes to commit.")))
+      (org-sync-mode--pull repo-root))
+    ;; Check again after pulling, whatever its exit code: an autostash can
+    ;; leave conflicts behind even when the pull itself succeeds.
+    (when (or (not org-sync-mode-auto-pull)
+              (org-sync-mode--safe-to-commit-p repo-root))
+      (org-sync-mode--commit-and-push repo-root)))
   (org-sync-mode--cancel-timer repo-root))
 
 (defun org-sync-mode-after-save ()
