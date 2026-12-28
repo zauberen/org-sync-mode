@@ -37,9 +37,11 @@ This includes earlier commits that have not been pushed yet."
   :type 'boolean
   :group 'org-sync-mode)
 
-(defcustom org-sync-mode-commit-message "Auto-sync Org notes"
-  "Commit message to use for automatic commits."
-  :type 'string
+(defcustom org-sync-mode-commit-message nil
+  "Commit message to use for automatic commits.
+If nil, describe the changed files, e.g. \"edit: work\" for work.org."
+  :type '(choice (const :tag "Describe the changed files" nil)
+                 (string :tag "Fixed message"))
   :group 'org-sync-mode)
 
 (defcustom org-sync-mode-save-threshold 5
@@ -53,6 +55,9 @@ If nil, use `org-directory'.  Directories that do not exist or are not
 inside a Git repo are ignored."
   :type '(repeat directory)
   :group 'org-sync-mode)
+
+(defconst org-sync-mode--summary-length 50
+  "Recommended maximum length of a Git commit summary line.")
 
 ;; Defined by `define-minor-mode' below; declared here for the byte-compiler.
 (defvar org-sync-mode)
@@ -128,6 +133,63 @@ commit the result (or abort the merge or rebase)."
       (message "Org-sync-mode: Pulled latest changes.")
     (message "Org-sync-mode: WARNING - git pull failed for %s." repo-root)))
 
+(defun org-sync-mode--staged-changes (repo-root)
+  "Return the staged changes in REPO-ROOT as a list of (TYPE . FILE).
+TYPE is \"new\", \"edit\" or \"deleted\", and FILE is relative to REPO-ROOT.
+A renamed file counts as one deleted file and one new file."
+  (let* ((default-directory repo-root)
+         (coding-system-for-read 'utf-8)
+         ;; With -z the output is STATUS NUL FILE NUL, with FILE unquoted.
+         (fields (with-temp-buffer
+                   (call-process "git" nil '(t nil) nil "diff" "--cached"
+                                 "--name-status" "--no-renames" "-z")
+                   (split-string (buffer-string) "\0" t))))
+    (cl-loop for (status file) on fields by #'cddr
+             collect (cons (pcase status
+                             ("A" "new")
+                             ("D" "deleted")
+                             (_ "edit"))
+                           file))))
+
+(defun org-sync-mode--display-name (file)
+  "Return a short name for FILE, without its directory or .org extension.
+For a Denote file, such as 20240131T093000--my-title__tag.org, return the
+title with spaces between words."
+  (let ((name (file-name-nondirectory file)))
+    (if (and (string-match-p
+              "\\(?:\\`\\|@@\\)[0-9]\\{8\\}T[0-9]\\{6\\}\\(?:--\\|==\\|__\\|@@\\|\\.\\|\\'\\)"
+              name)
+             (string-match "--\\([^.]+?\\)\\(?:==\\|__\\|@@\\|\\.\\|\\'\\)" name))
+        (subst-char-in-string ?- ?\s (match-string 1 name))
+      (string-remove-suffix ".org" name))))
+
+(defun org-sync-mode--describe-changes (changes)
+  "Return a commit message describing CHANGES, a list of (TYPE . FILE).
+The body lists the full file names if there are several files, or if the
+summary had to be shortened."
+  (if (= 1 (length changes))
+      (let* ((file (cdar changes))
+             (summary (format "%s: %s" (caar changes)
+                              (org-sync-mode--display-name file))))
+        (if (<= (length summary) org-sync-mode--summary-length)
+            summary
+          (format "%s...\n\n%s"
+                  (substring summary 0 (- org-sync-mode--summary-length 3))
+                  file)))
+    (format "%s: multiple files\n\n%s"
+            (string-join (cl-remove-if-not (lambda (type) (assoc type changes))
+                                           '("new" "edit" "deleted"))
+                         "/")
+            (mapconcat (lambda (change)
+                         (format "%s: %s" (car change) (cdr change)))
+                       changes "\n"))))
+
+(defun org-sync-mode--commit-message (repo-root)
+  "Return the message for committing the staged changes in REPO-ROOT."
+  (or org-sync-mode-commit-message
+      (org-sync-mode--describe-changes
+       (org-sync-mode--staged-changes repo-root))))
+
 (defun org-sync-mode--commit (repo-root)
   "Commit any changes in REPO-ROOT.  Return non-nil if a commit was made."
   (org-sync-mode--git-run repo-root "add" ".")
@@ -136,7 +198,9 @@ commit the result (or abort the merge or rebase)."
    ((= 0 (org-sync-mode--git-run repo-root "diff-index" "--quiet" "HEAD" "--"))
     (message "Org-sync-mode: No changes to commit.")
     nil)
-   ((= 0 (org-sync-mode--git-run repo-root "commit" "-m" org-sync-mode-commit-message))
+   ((= 0 (let ((coding-system-for-write 'utf-8)) ; for non-ASCII file names
+           (org-sync-mode--git-run repo-root "commit" "-m"
+                                   (org-sync-mode--commit-message repo-root))))
     (message "Org-sync-mode: Committed changes.")
     t)
    (t
