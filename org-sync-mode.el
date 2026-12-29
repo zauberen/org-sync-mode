@@ -10,7 +10,8 @@
 
 ;; `org-sync-mode' is a global minor mode that commits, and optionally
 ;; pulls and pushes, the Git repository containing an Org file some time
-;; after you save that file.  It also syncs when Emacs starts.
+;; after you save that file.  It also syncs when Emacs starts and, if pulling
+;; is enabled, regularly from then on.
 ;;
 ;; Saves are debounced: a sync runs once you have not saved anything in the
 ;; repository for `org-sync-mode-wait-seconds', or as soon as you have saved
@@ -75,7 +76,11 @@ If nil, always wait for `org-sync-mode-wait-seconds'."
 
 (defcustom org-sync-mode-auto-pull nil
   "If non-nil, merge the upstream branch after committing.
-If the merge conflicts, syncing stops until the conflict is resolved."
+If the merge conflicts, syncing stops until the conflict is resolved.
+
+While `org-sync-mode' is enabled this also syncs regularly, even if you do
+not save anything: every five times `org-sync-mode-wait-seconds', but at most
+once a minute.  Repositories with unsaved edits are skipped until you save."
   :type 'boolean)
 
 (defcustom org-sync-mode-auto-push nil
@@ -91,6 +96,12 @@ If nil, describe the changed files, e.g. \"edit: work\" for work.org."
 (defcustom org-sync-mode-network-timeout 120
   "Seconds after which a fetch or push is given up on."
   :type 'number)
+
+(defconst org-sync-mode--pull-factor 5
+  "How many times `org-sync-mode-wait-seconds' to wait between regular pulls.")
+
+(defconst org-sync-mode--min-pull-interval 60
+  "Minimum number of seconds between regular pulls.")
 
 (defconst org-sync-mode--summary-length 50
   "Recommended maximum length of a Git commit summary line.")
@@ -109,11 +120,18 @@ If nil, describe the changed files, e.g. \"edit: work\" for work.org."
   process       ; The current Git process.
   network       ; Non-nil if that process talks to a remote.
   verbose       ; Non-nil to report even if there was nothing to do.
+  auto          ; Non-nil if this is synced automatically, not just on demand.
+  regular       ; Non-nil if the running sync is merely a regular pull.
+  problem       ; Why the last sync was cut short, or nil if it was not.
+  blocked       ; Non-nil if the last sync ended with a warning.
   git-dir       ; The repository's Git directory.
   done)         ; What this sync did so far, most recent first.
 
 (defvar org-sync-mode--repos (make-hash-table :test 'equal)
   "Hash table mapping top-level directories to `org-sync-mode--repo's.")
+
+(defvar org-sync-mode--pull-timer nil
+  "Timer for the next regular pull.")
 
 (defvar org-sync-mode--exiting nil
   "Non-nil while Emacs exits.
@@ -312,6 +330,12 @@ PROBLEM is a string describing why the sync was cut short, if it was."
   (let ((name (abbreviate-file-name (org-sync-mode--repo-root repo)))
         (done (string-join (reverse (org-sync-mode--repo-done repo)) ", ")))
     (cond
+     ;; Being offline for a while should not lead to a message every time.
+     ((and problem
+           (string-empty-p done)
+           (org-sync-mode--repo-regular repo)
+           (not (org-sync-mode--repo-verbose repo))
+           (equal problem (org-sync-mode--repo-problem repo))))
      (problem
       (message "org-sync: %s: %s%s (see %s)" name
                (if (string-empty-p done) "" (concat done ", but "))
@@ -321,21 +345,30 @@ PROBLEM is a string describing why the sync was cut short, if it was."
      ((org-sync-mode--repo-verbose repo)
       (message "org-sync: %s: nothing to do" name))))
   (setf (org-sync-mode--repo-running repo) nil
-        (org-sync-mode--repo-verbose repo) nil)
+        (org-sync-mode--repo-verbose repo) nil
+        (org-sync-mode--repo-regular repo) nil
+        (org-sync-mode--repo-problem repo) problem
+        (org-sync-mode--repo-blocked repo) nil)
   (when (org-sync-mode--repo-queued repo)
     (setf (org-sync-mode--repo-queued repo) nil)
     (org-sync-mode--start repo)))
 
 (defun org-sync-mode--block (repo reason)
   "End the running sync of REPO and warn that it is blocked because of REASON."
-  (org-sync-mode--finish repo (concat "not syncing: " reason))
-  (unless org-sync-mode--exiting
-    (display-warning
-     'org-sync-mode
-     (format "Sync stopped for %s: %s.
+  ;; Regular pulls must not nag someone who is busy resolving a conflict.
+  (let ((known (and (org-sync-mode--repo-regular repo)
+                    (not (org-sync-mode--repo-verbose repo))
+                    (org-sync-mode--repo-blocked repo))))
+    (org-sync-mode--finish repo (concat "not syncing: " reason))
+    (setf (org-sync-mode--repo-blocked repo) t)
+    (unless (or known org-sync-mode--exiting)
+      (display-warning
+       'org-sync-mode
+       (format "Sync stopped for %s: %s.
 Syncing resumes once you resolve this and commit the result (or abort the
 operation)."
-             (abbreviate-file-name (org-sync-mode--repo-root repo)) reason))))
+               (abbreviate-file-name (org-sync-mode--repo-root repo))
+               reason)))))
 
 (defun org-sync-mode--conflicts (status)
   "Return the files with unresolved conflicts in STATUS.
@@ -560,7 +593,8 @@ see `org-sync-mode-directories'"
                    (abbreviate-file-name file)
                    (abbreviate-file-name org-directory)))
       (let ((repo (org-sync-mode--get-repo root)))
-        (setf (org-sync-mode--repo-unsynced repo) t)
+        (setf (org-sync-mode--repo-unsynced repo) t
+              (org-sync-mode--repo-auto repo) t)
         (cl-incf (org-sync-mode--repo-saves repo))
         (if (and org-sync-mode-save-threshold
                  (>= (org-sync-mode--repo-saves repo)
@@ -631,12 +665,52 @@ exiting is quick; the commits are pushed by the next sync."
 
 (defun org-sync-mode--startup-sync ()
   "Sync the repositories in `org-sync-mode-startup-directories'.
-Errors are reported as messages so they cannot interrupt Emacs startup."
+Also schedule the first regular pull.  Errors are reported as messages so
+they cannot interrupt Emacs startup."
   ;; The mode may have been turned off again since this was scheduled.
   (when org-sync-mode
+    (org-sync-mode--schedule-pull)
     (with-demoted-errors "org-sync: Startup sync failed: %S"
       (dolist (root (org-sync-mode--startup-roots))
-        (org-sync-mode--start (org-sync-mode--get-repo root))))))
+        (let ((repo (org-sync-mode--get-repo root)))
+          (setf (org-sync-mode--repo-auto repo) t)
+          (org-sync-mode--start repo))))))
+
+(defun org-sync-mode--cancel-pull ()
+  "Cancel the next regular pull, if one is scheduled."
+  (when org-sync-mode--pull-timer
+    (cancel-timer org-sync-mode--pull-timer)
+    (setq org-sync-mode--pull-timer nil)))
+
+(defun org-sync-mode--schedule-pull ()
+  "Schedule the next regular pull, replacing any that is scheduled already.
+This does not use a repeating timer so that changes to
+`org-sync-mode-wait-seconds' take effect."
+  (org-sync-mode--cancel-pull)
+  (setq org-sync-mode--pull-timer
+        (run-with-timer (max org-sync-mode--min-pull-interval
+                             (* org-sync-mode--pull-factor
+                                org-sync-mode-wait-seconds))
+                        nil #'org-sync-mode--regular-pull)))
+
+(defun org-sync-mode--regular-pull ()
+  "Sync all automatically synced repositories if pulling is enabled.
+Then do so again after a while.  This is a complete sync, because local
+changes have to be committed before merging."
+  (org-sync-mode--schedule-pull)
+  (when org-sync-mode-auto-pull
+    (dolist (repo (hash-table-values org-sync-mode--repos))
+      (with-demoted-errors "org-sync: Regular pull failed: %S"
+        (unless (or (not (org-sync-mode--repo-auto repo))
+                    ;; A sync is running, or will after the last save.
+                    (org-sync-mode--repo-running repo)
+                    (org-sync-mode--repo-timer repo)
+                    ;; Do not change files under someone who is editing them.
+                    ;; Saving leads to a sync anyway.
+                    (seq-some #'buffer-modified-p
+                              (org-sync-mode--buffers repo)))
+          (setf (org-sync-mode--repo-regular repo) t)
+          (org-sync-mode--start repo))))))
 
 (defun org-sync-mode--schedule-startup-sync ()
   "Arrange for `org-sync-mode--startup-sync' to run once init is done.
@@ -652,7 +726,8 @@ Waiting until then means settings made after the mode is enabled still apply."
   "Global minor mode to automatically sync Org notes with Git.
 Saving an Org file inside a Git repository commits that repository after a
 short delay, and optionally pulls and pushes.  This also happens as soon as
-Emacs has started, or right away if the mode is enabled later.
+Emacs has started, or right away if the mode is enabled later, and regularly
+from then on if `org-sync-mode-auto-pull' is non-nil.
 See the customization group `org-sync-mode', in particular
 `org-sync-mode-directories'."
   :lighter " OrgSync"
@@ -666,11 +741,13 @@ See the customization group `org-sync-mode', in particular
         (org-sync-mode--schedule-startup-sync))
     (remove-hook 'after-save-hook #'org-sync-mode-after-save)
     (remove-hook 'kill-emacs-hook #'org-sync-mode--commit-before-exit)
+    (org-sync-mode--cancel-pull)
     ;; A sync that is already running is left to complete.
     (dolist (repo (hash-table-values org-sync-mode--repos))
       (org-sync-mode--cancel-timer repo)
       (setf (org-sync-mode--repo-saves repo) 0
             (org-sync-mode--repo-unsynced repo) nil
+            (org-sync-mode--repo-auto repo) nil
             (org-sync-mode--repo-queued repo) nil))))
 
 (provide 'org-sync-mode)

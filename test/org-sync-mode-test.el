@@ -248,6 +248,99 @@ Both contain a file \"n.org\"."
           (should (org-sync-mode--wanted-p (concat a "n.org")))
           (should (org-sync-mode--wanted-p (concat b "n.org"))))))))
 
+;;;; Regular pulls
+
+(defun org-sync-mode-test--regular-pull (name)
+  "Do a regular pull and wait for the repository called NAME."
+  (org-sync-mode--regular-pull)
+  (org-sync-mode-test--wait name))
+
+(ert-deftest org-sync-mode-test-regular-pull ()
+  "Changes are pulled regularly, but only if wanted and unless editing."
+  (org-sync-mode-test--with-repos
+    (let ((org-sync-mode-startup-directories
+           (list (org-sync-mode-test--file "a"))))
+      (org-sync-mode 1)
+      (org-sync-mode--startup-sync)
+      (org-sync-mode-test--wait "a"))
+    ;; This was only synced on demand, so leave it alone from now on.
+    (org-sync-mode-test--sync "b")
+    (org-sync-mode-test--sh
+     "b" "echo theirs >> n.org; git commit -qam b; git push -q; echo x > new")
+    (let ((org-sync-mode-auto-pull nil))
+      (org-sync-mode--regular-pull)
+      (should-not (org-sync-mode--repo-running (org-sync-mode-test--repo "a"))))
+    (with-current-buffer
+        (find-file-noselect (org-sync-mode-test--file "a/n.org"))
+      (insert "x")
+      (org-sync-mode--regular-pull)
+      (should-not (org-sync-mode--repo-running (org-sync-mode-test--repo "a")))
+      ;; Now the sync that follows the save takes care of it.
+      (save-buffer)
+      (org-sync-mode--regular-pull)
+      (should-not (org-sync-mode--repo-running (org-sync-mode-test--repo "a")))
+      (org-sync-mode--cancel-timer (org-sync-mode-test--repo "a"))
+      (org-sync-mode-test--regular-pull "a")
+      (should (org-sync-mode-test--said-p "a/: committed, pulled, pushed\\'"))
+      (should (string-match-p "theirs" (buffer-string))))
+    (should (equal (org-sync-mode-test--sh "b" "git status --porcelain")
+                   "?? new"))))
+
+(ert-deftest org-sync-mode-test-regular-pull-timer ()
+  "The timer for regular pulls follows the options and the mode."
+  (org-sync-mode-test--with-repos
+    (cl-flet ((delay () (- (float-time (timer--time org-sync-mode--pull-timer))
+                           (float-time))))
+      (org-sync-mode 1)
+      (org-sync-mode--startup-sync)
+      (should (memq org-sync-mode--pull-timer timer-list))
+      (should (< 295 (delay) 301))
+      ;; Each pull schedules the next one, and there is only ever one timer.
+      (let ((org-sync-mode-wait-seconds 0)
+            (old org-sync-mode--pull-timer))
+        (org-sync-mode--regular-pull)
+        (should-not (memq old timer-list))
+        (should (memq org-sync-mode--pull-timer timer-list))
+        (should (< 55 (delay) 61)))
+      (let ((old org-sync-mode--pull-timer))
+        (org-sync-mode -1)
+        (should-not org-sync-mode--pull-timer)
+        (should-not (memq old timer-list))))))
+
+(ert-deftest org-sync-mode-test-regular-pull-quiet ()
+  "Regular pulls report the same problem only once."
+  (org-sync-mode-test--with-repos
+    (org-sync-mode 1)
+    (setf (org-sync-mode--repo-auto (org-sync-mode-test--repo "a")) t)
+    (org-sync-mode-test--sh "" "mv remote gone")
+    (org-sync-mode-test--regular-pull "a")
+    (should (org-sync-mode-test--said-p "fetch failed"))
+    (setq org-sync-mode-test--messages nil)
+    (org-sync-mode-test--regular-pull "a")
+    (should-not (org-sync-mode-test--said-p "fetch failed"))
+    ;; Someone who asks gets an answer.
+    (org-sync-mode-test--sync "a")
+    (should (org-sync-mode-test--said-p "fetch failed"))
+    (org-sync-mode-test--sh
+     "" "mv gone remote; echo mine >> a/n.org
+         cd b; echo theirs >> n.org; git commit -qam b; git push -q")
+    (let ((warnings 0))
+      (cl-letf (((symbol-function 'display-warning)
+                 (lambda (&rest _) (cl-incf warnings))))
+        (dotimes (_ 3) (org-sync-mode-test--regular-pull "a"))
+        (should (= 1 warnings))
+        (org-sync-mode-test--sync "a")
+        (should (= 2 warnings))
+        ;; A new conflict is worth another warning.
+        (org-sync-mode-test--sh
+         "a" "echo both > n.org; git commit -qam resolved")
+        (org-sync-mode-test--regular-pull "a")
+        (org-sync-mode-test--sh
+         "b" "git pull -q; echo theirs >> n.org; git commit -qam b; git push -q")
+        (org-sync-mode-test--sh "a" "echo mine >> n.org")
+        (org-sync-mode-test--regular-pull "a")
+        (should (= 3 warnings))))))
+
 ;;;; Committing
 
 (ert-deftest org-sync-mode-test-commit-content ()

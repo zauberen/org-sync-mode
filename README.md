@@ -5,7 +5,7 @@ a little later the repository it lives in is committed and, if you want, merged
 with and pushed to its remote.
 
 - **Synced on startup**: get changes from your other computers as soon as Emacs
-  starts.
+  starts, and regularly while it is running.
 - **Debounced**: several saves in a row become a single commit.
 - **In the background**: Git never blocks Emacs, even if the network is slow.
 - **Careful with your notes**: local changes are committed before anything is
@@ -50,7 +50,7 @@ With the `use-package` built into Emacs 30, replace the `:ensure` line with
 | `org-sync-mode-startup-directories` | `nil`               | Sync these when Emacs starts; `nil` to use the directories above    |
 | `org-sync-mode-wait-seconds`    | `60`                    | Sync this long after the last save                                  |
 | `org-sync-mode-save-threshold`  | `5`                     | Sync right away after this many saves; `nil` to always wait         |
-| `org-sync-mode-auto-pull`       | `nil`                   | Fetch and merge the upstream branch after committing                |
+| `org-sync-mode-auto-pull`       | `nil`                   | Fetch and merge the upstream branch after committing, and regularly |
 | `org-sync-mode-auto-push`       | `nil`                   | Push if there are commits the upstream lacks                        |
 | `org-sync-mode-commit-message`  | `nil`                   | Fixed commit message; `nil` to describe the changed files           |
 | `org-sync-mode-network-timeout` | `120`                   | Give up on a fetch or push after this many seconds                  |
@@ -73,6 +73,19 @@ directories then triggers a sync, too.
 The startup sync follows the same settings as any other, so set
 `org-sync-mode-auto-pull` to `t` to fetch changes from your other computers. This
 happens in the background.
+
+## Regular pulls
+
+If `org-sync-mode-auto-pull` is `t`, Emacs also syncs regularly while you are not
+saving anything, so that changes from your other computers keep coming in. This
+happens every five times `org-sync-mode-wait-seconds`, so every 5 minutes by
+default, but at most once a minute.
+
+It applies to the repositories synced on startup and any in which you have saved
+a note since. Like any sync, it first commits whatever changed in the repository,
+and pushes if `org-sync-mode-auto-push` is `t`. A repository is skipped while you
+have unsaved edits to one of its files, so that files do not change while you are
+editing them; it is synced after you save.
 
 ## Commit messages
 
